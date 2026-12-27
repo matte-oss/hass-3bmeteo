@@ -22,6 +22,11 @@ class TrBMeteoApiError(Exception):
     """Exception for API errors."""
 
 
+def _describe(err: Exception) -> str:
+    """Describe an error without the API key, which is part of the URL."""
+    return f"{type(err).__name__}: {err}".replace(API_KEY, "***")
+
+
 class TrBMeteoApiClient:
     """API client for 3BMeteo weather service."""
 
@@ -59,12 +64,18 @@ class TrBMeteoApiClient:
                         f"API request failed with status {response.status}"
                     )
                 return await response.json()
-        except TimeoutError as err:
-            raise TrBMeteoApiError(f"Timeout connecting to API: {err}") from err
+        # "from None" keeps the original error, whose text may hold the full URL
+        # and so the API key, out of any logged traceback.
+        except TimeoutError:
+            raise TrBMeteoApiError("Timeout connecting to API") from None
         except aiohttp.ClientError as err:
-            raise TrBMeteoApiError(f"Error connecting to API: {err}") from err
+            raise TrBMeteoApiError(
+                f"Error connecting to API: {_describe(err)}"
+            ) from None
         except ValueError as err:
-            raise TrBMeteoApiError(f"Malformed JSON from API: {err}") from err
+            raise TrBMeteoApiError(
+                f"Malformed JSON from API: {_describe(err)}"
+            ) from None
 
     async def get_weather(
         self, location_id: int, sector_id: int, language: str = "it"
