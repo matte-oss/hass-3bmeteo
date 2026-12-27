@@ -47,6 +47,14 @@ _LOGGER = logging.getLogger(__name__)
 _REPORTED_SYMBOLS: set[int] = set()
 
 
+def _parse_wind_speed(data: dict[str, Any]) -> float | None:
+    """Return the wind speed of a forecast entry. Zero is a valid speed."""
+    try:
+        return float((data.get("vento") or {}).get("intensita"))
+    except (ValueError, TypeError):
+        return None
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     config_entry: ConfigEntry,
@@ -358,28 +366,10 @@ class TrBMeteoWeatherEntity(CoordinatorEntity[TrBMeteoDataUpdateCoordinator], We
     def native_wind_speed(self) -> float | None:
         """Return the wind speed."""
         hourly = self._current_hourly
-        if hourly:
-            vento = hourly.get("vento", {})
-            if vento:
-                intensita = vento.get("intensita")
-                if intensita:
-                    try:
-                        return float(intensita)
-                    except (ValueError, TypeError):
-                        pass
-
-        forecast = self._current_forecast
-        if forecast:
-            tempo = forecast.get("tempo_medio", {})
-            vento = tempo.get("vento", {})
-            if vento:
-                intensita = vento.get("intensita")
-                if intensita:
-                    try:
-                        return float(intensita)
-                    except (ValueError, TypeError):
-                        pass
-        return None
+        if hourly and (speed := _parse_wind_speed(hourly)) is not None:
+            return speed
+        forecast = self._current_forecast or {}
+        return _parse_wind_speed(forecast.get("tempo_medio") or {})
 
     @property
     def wind_bearing(self) -> float | None:
@@ -460,11 +450,7 @@ class TrBMeteoWeatherEntity(CoordinatorEntity[TrBMeteoDataUpdateCoordinator], We
             }
 
             if vento:
-                try:
-                    wind_speed = float(vento.get("intensita", 0))
-                    forecast[ATTR_FORECAST_NATIVE_WIND_SPEED] = wind_speed
-                except (ValueError, TypeError):
-                    pass
+                forecast[ATTR_FORECAST_NATIVE_WIND_SPEED] = _parse_wind_speed(tempo)
                 forecast[ATTR_FORECAST_WIND_BEARING] = self._get_wind_bearing(
                     vento.get("direzione")
                 )
@@ -532,11 +518,9 @@ class TrBMeteoWeatherEntity(CoordinatorEntity[TrBMeteoDataUpdateCoordinator], We
                 }
 
                 if vento:
-                    try:
-                        wind_speed = float(vento.get("intensita", 0))
-                        forecast[ATTR_FORECAST_NATIVE_WIND_SPEED] = wind_speed
-                    except (ValueError, TypeError):
-                        pass
+                    forecast[ATTR_FORECAST_NATIVE_WIND_SPEED] = _parse_wind_speed(
+                        hourly
+                    )
                     forecast[ATTR_FORECAST_WIND_BEARING] = self._get_wind_bearing(
                         vento.get("direzione")
                     )
