@@ -231,9 +231,11 @@ class TrBMeteoOptionsFlow(config_entries.OptionsFlow):
     ) -> FlowResult:
         """Manage the options."""
         errors: dict[str, str] = {}
-        current = self.config_entry.options.get(
-            CONF_TIMEZONE,
-            self.config_entry.data.get(CONF_TIMEZONE, self.hass.config.time_zone),
+        # The stored zone can be None, when the search did not return one.
+        current = (
+            self.config_entry.options.get(CONF_TIMEZONE)
+            or self.config_entry.data.get(CONF_TIMEZONE)
+            or self.hass.config.time_zone
         )
 
         if user_input is not None:
