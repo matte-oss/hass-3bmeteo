@@ -18,8 +18,22 @@ REQUEST_HEADERS = {
 }
 
 
+# HTTP statuses meaning that the requested location does not exist
+INVALID_REQUEST_STATUSES = frozenset({400, 404, 422})
+
+
 class TrBMeteoApiError(Exception):
     """Exception for API errors."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        """Initialize the error, with the HTTP status when there is one."""
+        super().__init__(message)
+        self.status = status
+
+
+def _describe(err: Exception) -> str:
+    """Describe an error without the API key, which is part of the URL."""
+    return f"{type(err).__name__}: {err}".replace(API_KEY, "***")
 
 
 class TrBMeteoApiClient:
@@ -56,15 +70,22 @@ class TrBMeteoApiClient:
             ) as response:
                 if response.status != 200:
                     raise TrBMeteoApiError(
-                        f"API request failed with status {response.status}"
+                        f"API request failed with status {response.status}",
+                        response.status,
                     )
                 return await response.json()
-        except TimeoutError as err:
-            raise TrBMeteoApiError(f"Timeout connecting to API: {err}") from err
+        # "from None" keeps the original error, whose text may hold the full URL
+        # and so the API key, out of any logged traceback.
+        except TimeoutError:
+            raise TrBMeteoApiError("Timeout connecting to API") from None
         except aiohttp.ClientError as err:
-            raise TrBMeteoApiError(f"Error connecting to API: {err}") from err
+            raise TrBMeteoApiError(
+                f"Error connecting to API: {_describe(err)}"
+            ) from None
         except ValueError as err:
-            raise TrBMeteoApiError(f"Malformed JSON from API: {err}") from err
+            raise TrBMeteoApiError(
+                f"Malformed JSON from API: {_describe(err)}"
+            ) from None
 
     async def get_weather(
         self, location_id: int, sector_id: int, language: str = "it"
@@ -145,9 +166,14 @@ class TrBMeteoApiClient:
 
         Returns:
             True if location is valid
+
+        Raises:
+            TrBMeteoApiError: If the API cannot be reached or fails
         """
         try:
             data = await self.get_weather(location_id, sector_id)
-            return "localita" in data
-        except TrBMeteoApiError:
-            return False
+        except TrBMeteoApiError as err:
+            if err.status in INVALID_REQUEST_STATUSES:
+                return False
+            raise
+        return isinstance(data, dict) and bool(data.get("localita"))

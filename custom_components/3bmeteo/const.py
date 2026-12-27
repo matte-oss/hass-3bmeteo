@@ -72,7 +72,14 @@ CONDITION_MAP: Final[dict[int, str]] = {
     48: "snowy-rainy",  # pioggia e neve
     49: "partlycloudy",  # MISSING - likely transition condition
     50: "sunny",  # sereno
+    # Restored from the first version of this table (commit f5862b4), the only
+    # known source for this ID.
+    81: "rainy",  # pioggia debole e schiarite
 }
+
+# Symbol IDs whose condition above is a guess (the "MISSING" entries). They are
+# logged once when seen, so the guess can be checked against 3BMeteo.
+GUESSED_SYMBOLS: Final[frozenset[int]] = frozenset({2, 22, 37, 42, 46, 49})
 
 # Wind direction mapping
 WIND_DIRECTION_MAP: Final[dict[str, float]] = {

@@ -25,7 +25,7 @@ from homeassistant.const import (
     UnitOfSpeed,
     UnitOfTemperature,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -37,14 +37,44 @@ from .const import (
     CONF_LOCATION_NAME,
     CONF_TIMEZONE,
     DOMAIN,
+    GUESSED_SYMBOLS,
     WIND_DIRECTION_MAP,
 )
 from .coordinator import TrBMeteoDataUpdateCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
-# Symbol IDs already reported as unmapped, so each is warned about only once.
+# Symbol IDs already reported (unmapped or guessed), so each is logged only once.
 _REPORTED_SYMBOLS: set[int] = set()
+
+
+def _parse_hour(value: Any) -> int | None:
+    """Return a forecast hour as an int (0-23), or None if it is unusable."""
+    try:
+        hour = int(value)
+    except (ValueError, TypeError):
+        return None
+    return hour if 0 <= hour <= 23 else None
+
+
+def _parse_symbol(data: dict[str, Any]) -> int | None:
+    """Return the symbol ID of a forecast entry, or None if it has no usable one."""
+    symbol_id = data.get("id_simbolo")
+    if not symbol_id:
+        return None
+    try:
+        return int(symbol_id)
+    except (ValueError, TypeError):
+        _LOGGER.debug("Unusable 3BMeteo weather symbol: %r", symbol_id)
+        return None
+
+
+def _parse_wind_speed(data: dict[str, Any]) -> float | None:
+    """Return the wind speed of a forecast entry. Zero is a valid speed."""
+    try:
+        return float((data.get("vento") or {}).get("intensita"))
+    except (ValueError, TypeError):
+        return None
 
 
 async def async_setup_entry(
@@ -97,7 +127,8 @@ class TrBMeteoWeatherEntity(CoordinatorEntity[TrBMeteoDataUpdateCoordinator], We
     _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_native_pressure_unit = UnitOfPressure.HPA
     _attr_native_precipitation_unit = UnitOfPrecipitationDepth.MILLIMETERS
-    _attr_native_wind_speed_unit = UnitOfSpeed.KILOMETERS_PER_HOUR
+    # The API sends wind and gusts in knots, although the 3BMeteo app shows km/h.
+    _attr_native_wind_speed_unit = UnitOfSpeed.KNOTS
     _attr_supported_features = (
         WeatherEntityFeature.FORECAST_DAILY | WeatherEntityFeature.FORECAST_HOURLY
     )
@@ -125,6 +156,14 @@ class TrBMeteoWeatherEntity(CoordinatorEntity[TrBMeteoDataUpdateCoordinator], We
             entry_type=DeviceEntryType.SERVICE,
         )
 
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Write the new state and push the new forecasts to open dashboards."""
+        super()._handle_coordinator_update()
+        self._config_entry.async_create_task(
+            self.hass, self.async_update_listeners(None)
+        )
+
     @property
     def _location_data(self) -> dict[str, Any] | None:
         """Return location data from coordinator."""
@@ -133,14 +172,20 @@ class TrBMeteoWeatherEntity(CoordinatorEntity[TrBMeteoDataUpdateCoordinator], We
         return None
 
     @property
-    def _current_forecast(self) -> dict[str, Any] | None:
-        """Return current day forecast data."""
-        location = self._location_data
-        if location and "previsione_giorno" in location:
-            forecasts = location["previsione_giorno"]
-            if forecasts:
-                return forecasts[0]
-        return None
+    def _today(self) -> str:
+        """Return today's date at the location, in the API format."""
+        return dt_util.now(self._location_timezone).strftime("%Y-%m-%d")
+
+    @property
+    def _current_forecast(self) -> dict[str, Any]:
+        """Return the average conditions of the current day (empty if missing)."""
+        forecasts = (self._location_data or {}).get("previsione_giorno")
+        if not forecasts:
+            return {}
+        today = self._today
+        # Past midnight the first day is yesterday, until the next update.
+        day = next((f for f in forecasts if f.get("data") == today), forecasts[0])
+        return day.get("tempo_medio") or {}
 
     @property
     def _current_hourly(self) -> dict[str, Any] | None:
@@ -148,63 +193,72 @@ class TrBMeteoWeatherEntity(CoordinatorEntity[TrBMeteoDataUpdateCoordinator], We
         if not self.coordinator.data:
             return None
 
-        # Try to get hourly data from the dedicated hourly endpoint
-        hourly_days = self.coordinator.data.get("hourly_forecast", [])
-        if hourly_days:
-            now = dt_util.now(self._location_timezone)
-            current_date = now.strftime("%Y-%m-%d")
+        # Pick the nearest hour instead of assuming the exact one is present: the
+        # API may drop hours that have already elapsed.
+        now = dt_util.now(self._location_timezone)
+        for day_data in self.coordinator.data.get("hourly_forecast") or []:
+            if day_data.get("data") != self._today:
+                continue
 
-            for day_data in hourly_days:
-                if day_data.get("data") != current_date:
-                    continue
-
-                hourly_list = [
-                    hourly
-                    for hourly in day_data.get("previsione_oraria", [])
-                    if isinstance(hourly.get("ora"), int)
+            by_hour = {
+                hour: hourly
+                for hourly in day_data.get("previsione_oraria") or []
+                if (hour := _parse_hour(hourly.get("ora"))) is not None
+            }
+            if by_hour:
+                return by_hour[
+                    min(by_hour, key=lambda hour: abs(hour * 60 - now.hour * 60 - now.minute))
                 ]
-                if hourly_list:
-                    # Pick the nearest hour instead of assuming the exact one is
-                    # present: the API may drop hours that have already elapsed.
-                    return min(
-                        hourly_list,
-                        key=lambda h: abs(
-                            self._forecast_datetime(day_data["data"], h["ora"]) - now
-                        ),
-                    )
 
         # Fallback to the hourly data embedded in the daily forecast
-        forecast = self._current_forecast
-        if forecast and (hourly := forecast.get("previsione_oraria")):
-            return hourly[0]
+        for day_data in (self._location_data or {}).get("previsione_giorno") or []:
+            if day_data.get("data") == self._today and (
+                hourly := day_data.get("previsione_oraria")
+            ):
+                return hourly[0]
         return None
 
-    def _get_condition(self, symbol_id: int | None, is_night: bool = False) -> str | None:
-        """Map 3bmeteo symbol ID to Home Assistant condition.
+    def _get_condition(
+        self, data: dict[str, Any], when: str, is_night: bool = False
+    ) -> str | None:
+        """Map the symbol of a forecast entry to a Home Assistant condition.
 
         Args:
-            symbol_id: The 3BMeteo weather symbol ID
+            data: The forecast entry, as returned by the API
+            when: Date (and hour) of the entry, used in the logs
             is_night: Whether it's nighttime (default: False)
 
         Returns:
             Home Assistant weather condition string
         """
+        symbol_id = _parse_symbol(data)
         if symbol_id is None:
             return None
         condition = CONDITION_MAP.get(symbol_id)
-        if condition is None:
-            # Reporting an unmapped symbol as "cloudy" invents a forecast.
-            # Leave it unset so the UI shows unknown instead.
-            if symbol_id not in _REPORTED_SYMBOLS:
-                _REPORTED_SYMBOLS.add(symbol_id)
+        if (
+            condition is None or symbol_id in GUESSED_SYMBOLS
+        ) and symbol_id not in _REPORTED_SYMBOLS:
+            _REPORTED_SYMBOLS.add(symbol_id)
+            if condition is None:
                 _LOGGER.warning(
-                    "Unmapped 3BMeteo weather symbol %s, please report it upstream",
+                    "Unmapped 3BMeteo weather symbol %s in the forecast for %s, "
+                    "please report it upstream with this data: %s",
                     symbol_id,
+                    when,
+                    data,
                 )
             else:
-                _LOGGER.debug("Unmapped 3BMeteo weather symbol %s", symbol_id)
-            return None
-        # Return clear-night condition for clear skies during nighttime
+                _LOGGER.warning(
+                    "3BMeteo weather symbol %s in the forecast for %s is shown as "
+                    "'%s', which is only a guess. Please compare it with 3BMeteo "
+                    "and report it upstream with this data: %s",
+                    symbol_id,
+                    when,
+                    condition,
+                    data,
+                )
+        # An unmapped symbol stays unset, so the UI shows unknown: reporting it
+        # as "cloudy" would invent a forecast.
         if condition == "sunny" and is_night:
             return "clear-night"
         return condition
@@ -243,7 +297,7 @@ class TrBMeteoWeatherEntity(CoordinatorEntity[TrBMeteoDataUpdateCoordinator], We
         """
         date = dt_util.parse_date(date_str)
         if date is None:
-            _LOGGER.warning("Unparsable forecast date from API: %s", date_str)
+            _LOGGER.warning("Unparsable forecast date from API: %r", date_str)
             return None
         return datetime(
             date.year, date.month, date.day, hour, tzinfo=self._location_timezone
@@ -252,35 +306,17 @@ class TrBMeteoWeatherEntity(CoordinatorEntity[TrBMeteoDataUpdateCoordinator], We
     @property
     def condition(self) -> str | None:
         """Return the current condition."""
-        # Check if we have hourly data with notte field
         hourly = self._current_hourly
-        if hourly:
-            is_night = self._is_night(hourly.get("notte"))
-            # Try to get symbol from hourly data
-            symbol_id = hourly.get("id_simbolo")
-            if symbol_id:
-                try:
-                    symbol_int = int(symbol_id)
-                    condition = self._get_condition(symbol_int, is_night)
-                    _LOGGER.debug("Current condition: symbol %s (night=%s) mapped to %s", symbol_id, is_night, condition)
-                    return condition
-                except (ValueError, TypeError) as e:
-                    _LOGGER.warning("Failed to convert symbol_id '%s' to int: %s", symbol_id, e)
+        if hourly and _parse_symbol(hourly) is not None:
+            hour = _parse_hour(hourly.get("ora"))
+            return self._get_condition(
+                hourly,
+                self._today if hour is None else f"{self._today} {hour:02d}:00",
+                self._is_night(hourly.get("notte")),
+            )
 
         # Fallback to daily forecast (do not use nighttime flag for daily forecast)
-        forecast = self._current_forecast
-        if forecast:
-            tempo = forecast.get("tempo_medio", {})
-            symbol_id = tempo.get("id_simbolo")
-            if symbol_id:
-                try:
-                    symbol_int = int(symbol_id)
-                    condition = self._get_condition(symbol_int, is_night=False)
-                    _LOGGER.debug("Current condition: symbol %s mapped to %s", symbol_id, condition)
-                    return condition
-                except (ValueError, TypeError) as e:
-                    _LOGGER.warning("Failed to convert symbol_id '%s' to int: %s", symbol_id, e)
-        return None
+        return self._get_condition(self._current_forecast, self._today)
 
     @property
     def native_temperature(self) -> float | None:
@@ -293,13 +329,10 @@ class TrBMeteoWeatherEntity(CoordinatorEntity[TrBMeteoDataUpdateCoordinator], We
             return temp_data
 
         # Fallback to average of min/max
-        forecast = self._current_forecast
-        if forecast:
-            tempo = forecast.get("tempo_medio", {})
-            t_min = tempo.get("t_min")
-            t_max = tempo.get("t_max")
-            if t_min is not None and t_max is not None:
-                return (t_min + t_max) / 2
+        t_min = self._current_forecast.get("t_min")
+        t_max = self._current_forecast.get("t_max")
+        if t_min is not None and t_max is not None:
+            return (t_min + t_max) / 2
         return None
 
     @property
@@ -326,11 +359,7 @@ class TrBMeteoWeatherEntity(CoordinatorEntity[TrBMeteoDataUpdateCoordinator], We
                     pass
 
         # Fallback to daily
-        forecast = self._current_forecast
-        if forecast:
-            tempo = forecast.get("tempo_medio", {})
-            return tempo.get("hr")
-        return None
+        return self._current_forecast.get("hr")
 
     @property
     def native_pressure(self) -> float | None:
@@ -339,55 +368,23 @@ class TrBMeteoWeatherEntity(CoordinatorEntity[TrBMeteoDataUpdateCoordinator], We
         if hourly:
             return hourly.get("pr")
 
-        forecast = self._current_forecast
-        if forecast:
-            tempo = forecast.get("tempo_medio", {})
-            return tempo.get("pr")
-        return None
+        return self._current_forecast.get("pr")
 
     @property
     def native_wind_speed(self) -> float | None:
         """Return the wind speed."""
         hourly = self._current_hourly
-        if hourly:
-            vento = hourly.get("vento", {})
-            if vento:
-                intensita = vento.get("intensita")
-                if intensita:
-                    try:
-                        return float(intensita)
-                    except (ValueError, TypeError):
-                        pass
-
-        forecast = self._current_forecast
-        if forecast:
-            tempo = forecast.get("tempo_medio", {})
-            vento = tempo.get("vento", {})
-            if vento:
-                intensita = vento.get("intensita")
-                if intensita:
-                    try:
-                        return float(intensita)
-                    except (ValueError, TypeError):
-                        pass
-        return None
+        if hourly and (speed := _parse_wind_speed(hourly)) is not None:
+            return speed
+        return _parse_wind_speed(self._current_forecast)
 
     @property
     def wind_bearing(self) -> float | None:
         """Return the wind bearing."""
-        hourly = self._current_hourly
-        if hourly:
-            vento = hourly.get("vento", {})
-            if vento:
-                return self._get_wind_bearing(vento.get("direzione"))
-
-        forecast = self._current_forecast
-        if forecast:
-            tempo = forecast.get("tempo_medio", {})
-            vento = tempo.get("vento", {})
-            if vento:
-                return self._get_wind_bearing(vento.get("direzione"))
-        return None
+        vento = (self._current_hourly or {}).get("vento") or self._current_forecast.get(
+            "vento"
+        )
+        return self._get_wind_bearing(vento.get("direzione")) if vento else None
 
     @property
     def native_wind_gust_speed(self) -> float | None:
@@ -396,11 +393,7 @@ class TrBMeteoWeatherEntity(CoordinatorEntity[TrBMeteoDataUpdateCoordinator], We
         if hourly:
             return hourly.get("raffica")
 
-        forecast = self._current_forecast
-        if forecast:
-            tempo = forecast.get("tempo_medio", {})
-            return tempo.get("raffica")
-        return None
+        return self._current_forecast.get("raffica")
 
     @property
     def attribution(self) -> str:
@@ -409,41 +402,30 @@ class TrBMeteoWeatherEntity(CoordinatorEntity[TrBMeteoDataUpdateCoordinator], We
 
     async def async_forecast_daily(self) -> list[Forecast] | None:
         """Return the daily forecast."""
-        location = self._location_data
-        if not location:
-            return None
-
-        forecasts = location.get("previsione_giorno", [])
+        forecasts = (self._location_data or {}).get("previsione_giorno")
         if not forecasts:
             return None
 
+        today = dt_util.now(self._location_timezone).date()
+
         result: list[Forecast] = []
         for day_forecast in forecasts:
-            tempo = day_forecast.get("tempo_medio", {})
+            tempo = day_forecast.get("tempo_medio")
             data = day_forecast.get("data")
 
-            if not data:
+            if not data or not tempo:
                 continue
 
+            # Past midnight the first day is yesterday, until the next update.
             forecast_time = self._forecast_datetime(data)
-            if forecast_time is None:
+            if forecast_time is None or forecast_time.date() < today:
                 continue
 
-            vento = tempo.get("vento", {})
-            symbol_id = tempo.get("id_simbolo")
-
-            condition = None
-            if symbol_id:
-                try:
-                    symbol_int = int(symbol_id)
-                    condition = self._get_condition(symbol_int)
-                    _LOGGER.debug("Daily forecast for %s: symbol %s mapped to %s", data, symbol_id, condition)
-                except (ValueError, TypeError) as e:
-                    _LOGGER.warning("Failed to convert symbol_id '%s' to int for date %s: %s", symbol_id, data, e)
+            vento = tempo.get("vento")
 
             forecast: Forecast = {
                 ATTR_FORECAST_TIME: forecast_time.isoformat(),
-                ATTR_FORECAST_CONDITION: condition,
+                ATTR_FORECAST_CONDITION: self._get_condition(tempo, data),
                 ATTR_FORECAST_NATIVE_TEMP: tempo.get("t_max"),
                 ATTR_FORECAST_NATIVE_TEMP_LOW: tempo.get("t_min"),
                 ATTR_FORECAST_PRECIPITATION_PROBABILITY: tempo.get("probabilita_prec"),
@@ -451,11 +433,7 @@ class TrBMeteoWeatherEntity(CoordinatorEntity[TrBMeteoDataUpdateCoordinator], We
             }
 
             if vento:
-                try:
-                    wind_speed = float(vento.get("intensita", 0))
-                    forecast[ATTR_FORECAST_NATIVE_WIND_SPEED] = wind_speed
-                except (ValueError, TypeError):
-                    pass
+                forecast[ATTR_FORECAST_NATIVE_WIND_SPEED] = _parse_wind_speed(tempo)
                 forecast[ATTR_FORECAST_WIND_BEARING] = self._get_wind_bearing(
                     vento.get("direzione")
                 )
@@ -470,7 +448,7 @@ class TrBMeteoWeatherEntity(CoordinatorEntity[TrBMeteoDataUpdateCoordinator], We
             return None
 
         # Get hourly forecasts from the dedicated hourly endpoint
-        hourly_days = self.coordinator.data.get("hourly_forecast", [])
+        hourly_days = self.coordinator.data.get("hourly_forecast") or []
 
         result: list[Forecast] = []
 
@@ -482,10 +460,10 @@ class TrBMeteoWeatherEntity(CoordinatorEntity[TrBMeteoDataUpdateCoordinator], We
 
         for day_data in hourly_days:
             date_str = day_data.get("data", "")
-            hourly_list = day_data.get("previsione_oraria", [])
+            hourly_list = day_data.get("previsione_oraria") or []
 
             for hourly in hourly_list:
-                ora = hourly.get("ora")
+                ora = _parse_hour(hourly.get("ora"))
                 if ora is None:
                     continue
 
@@ -499,20 +477,12 @@ class TrBMeteoWeatherEntity(CoordinatorEntity[TrBMeteoDataUpdateCoordinator], We
                 else:
                     temperature = temp_data
 
-                vento = hourly.get("vento", {})
-                symbol_id = hourly.get("id_simbolo")
-
-                # Check if it's nighttime
-                is_night = self._is_night(hourly.get("notte"))
-
-                condition = None
-                if symbol_id:
-                    try:
-                        symbol_int = int(symbol_id)
-                        condition = self._get_condition(symbol_int, is_night)
-                        _LOGGER.debug("Hourly forecast for %s %02d:00: symbol %s (night=%s) mapped to %s", date_str, ora, symbol_id, is_night, condition)
-                    except (ValueError, TypeError) as e:
-                        _LOGGER.warning("Failed to convert symbol_id '%s' to int for %s %02d:00: %s", symbol_id, date_str, ora, e)
+                vento = hourly.get("vento")
+                condition = self._get_condition(
+                    hourly,
+                    f"{date_str} {ora:02d}:00",
+                    self._is_night(hourly.get("notte")),
+                )
 
                 forecast: Forecast = {
                     ATTR_FORECAST_TIME: forecast_time.isoformat(),
@@ -523,11 +493,9 @@ class TrBMeteoWeatherEntity(CoordinatorEntity[TrBMeteoDataUpdateCoordinator], We
                 }
 
                 if vento:
-                    try:
-                        wind_speed = float(vento.get("intensita", 0))
-                        forecast[ATTR_FORECAST_NATIVE_WIND_SPEED] = wind_speed
-                    except (ValueError, TypeError):
-                        pass
+                    forecast[ATTR_FORECAST_NATIVE_WIND_SPEED] = _parse_wind_speed(
+                        hourly
+                    )
                     forecast[ATTR_FORECAST_WIND_BEARING] = self._get_wind_bearing(
                         vento.get("direzione")
                     )
