@@ -72,6 +72,9 @@ CONDITION_MAP: Final[dict[int, str]] = {
     48: "snowy-rainy",  # pioggia e neve
     49: "partlycloudy",  # MISSING - likely transition condition
     50: "sunny",  # sereno
+    # Restored from the first version of this table (commit f5862b4), the only
+    # known source for this ID.
+    81: "rainy",  # pioggia debole e schiarite
 }
 
 # Wind direction mapping
